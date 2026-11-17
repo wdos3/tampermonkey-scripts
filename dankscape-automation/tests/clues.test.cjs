@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { fixture, lockManager, flush } = require('./harness.cjs');
 const { page } = require('./fixture.cjs');
-const { clueContent, nonogramContent, cipherContent, codebreakerContent, wireCodebreaker } = require('./clue-fixture.cjs');
+const { clueContent, nonogramContent, cipherContent, codebreakerContent, wireCodebreaker, lightsOutContent, wireLightsOut } = require('./clue-fixture.cjs');
 const { craftContent } = require('./craft-fixture.cjs');
 const KEY = 'dankscape-assistant:quest-queue:v1';
 const html = content => `<section class="content">${content}</section><div id="flash-stack"></div>`;
@@ -15,6 +15,8 @@ function trail(t, options = {}) {
   let f;
   const wire = window => {
     wireCodebreaker(window.document);
+    wireLightsOut(window.document);
+    window.document.querySelectorAll('#lights button').forEach(cell => cell.addEventListener('click', () => { clicks += 1; }));
     const output = window.document.getElementById('nono-cells');
     if (output) for (const cell of window.document.querySelectorAll('button.nono')) cell.addEventListener('click', () => {
       clicks += 1;
@@ -219,9 +221,8 @@ test('an idle trail reads the selected owned tier only after Start', async t => 
   assert.equal(f.queue().command.kind, 'read');
 });
 
-test('ambiguous, impossible, malformed and oversized nonograms stay unchanged without submission', async t => {
+test('impossible, malformed and oversized nonograms stay unchanged without submission', async t => {
   const cases = [
-    { rows: [[1], [1]], columns: [[1], [1]] },
     { rows: [[2], [2]], columns: [[1], [1]] },
     { rows: Array(11).fill([1]), columns: Array(11).fill([1]) },
     { beforeScript: w => { w.document.querySelector('.nono').dataset.i = '24'; } },
@@ -232,7 +233,7 @@ test('ambiguous, impossible, malformed and oversized nonograms stay unchanged wi
     await f.start(); await f.advance(100);
     assert.equal(f.clicks(), 0);
     assert.equal(f.state.requests.length, 0);
-    assert.match(f.status(), /No unique nonogram/);
+    assert.match(f.status(), /No valid nonogram/);
   }
 });
 
@@ -421,12 +422,12 @@ test('word search selects native endpoints and submits only when every word is f
   assert.equal(f.state.requests[0].answer, 'CAT DOG');
 });
 
-test('unseen Lights Out and Rune-lock formats pause without guesses, clicks or submissions', async t => {
+test('unrecognized Lights Out controls and unseen Rune-lock formats pause without submission', async t => {
   for (const type of ['Lights Out', 'Rune lock']) {
     const f = trail(t, { content: clueContent({ type, prompt: 'An unseen format.', body: '<input name="answer">' }) });
     await f.start(); await f.advance(1000);
     assert.equal(f.state.requests.length, 0);
-    assert.match(f.status(), /Unrecognized clue puzzle/);
+    assert.match(f.status(), /Unrecognized clue puzzle|Lights Out board is unrecognized/);
     assert.equal(f.queue().uncertain, false);
   }
 });
@@ -627,7 +628,7 @@ test('multiple-trail mode confirms the first reward before reading and solving t
 test('Resume trail adopts a manually completed unseen puzzle only after fresh step advancement', async t => {
   const f = trail(t, { content: clueContent({ type: 'Lights Out', prompt: 'An unseen format.', body: '<input name="answer">' }) });
   await f.start(); await f.advance(500);
-  assert.match(f.status(), /Unrecognized clue puzzle/);
+  assert.match(f.status(), /Unrecognized clue puzzle|Lights Out board is unrecognized/);
   f.respond(clueContent({ index: 2, progress: 20 }));
   await f.advance(500);
   assert.equal(f.state.requests.length, 0);
@@ -636,4 +637,209 @@ test('Resume trail adopts a manually completed unseen puzzle only after fresh st
   assert.equal(f.state.requests.length, 1);
   assert.equal(f.queue().command.index, 2);
   assert.equal(f.queue().trailsCompleted, 0);
+});
+
+test('Lights Out solves the three observed Medium boards using native buttons before one submission', async t => {
+  for (const [initial, minimum] of [['1011010100010100011100111', 7], ['0011011101010000010001110', 8], ['0101110010000011101101010', 9]]) {
+    const f = trail(t, { content: lightsOutContent(initial) });
+    await f.advance(100);
+    assert.equal(f.clicks(), 0);
+    await f.start(); await f.advance(100);
+    assert.equal(f.state.requests.length, 1, f.status());
+    assert.equal(f.document.getElementById('lights-count').textContent, String(minimum));
+    assert.equal(f.clicks(), minimum);
+    assert.ok(Array.from(f.document.querySelectorAll('#lights button')).every(b => b.style.boxShadow === 'none'));
+    assert.equal(f.queue().command.kind, 'answer'); assert.equal(f.queue().uncertain, true);
+    await f.advance(31000);
+    assert.equal(f.state.requests.length, 1);
+  }
+});
+
+test('Lights Out resets existing manual presses and accepts an already dark initial board', async t => {
+  const edited = trail(t, { content: lightsOutContent(), beforeScript(w) {
+    w.document.querySelector('#lights button[data-i="0"]').click();
+    w.document.querySelector('#lights button[data-i="24"]').click();
+  } });
+  await edited.start(); await edited.advance(100);
+  assert.equal(edited.state.requests.length, 1, edited.status());
+  assert.equal(edited.document.getElementById('lights-count').textContent, '7');
+  assert.equal(edited.queue().active, true);
+  const dark = trail(t, { content: lightsOutContent('0'.repeat(25)) });
+  await dark.start(); await dark.advance(100);
+  assert.equal(dark.state.requests.length, 1, dark.status());
+  assert.equal(dark.clicks(), 0);
+});
+
+test('Lights Out rejects unsolvable boards and changed metadata before clicking a lamp', async t => {
+  for (const beforeScript of [
+    w => { w.document.querySelector('#lights').dataset.state = '1' + '0'.repeat(24); },
+    w => { w.document.querySelector('#lights').dataset.state = 'broken'; },
+    w => w.document.querySelector('#lights button').remove(),
+    w => { w.document.querySelector('#lights button').dataset.i = '24'; },
+    w => { w.document.querySelector('#lights button').disabled = true; },
+    w => w.document.getElementById('lights-presses').remove(),
+    w => { w.document.getElementById('lights-count').textContent = 'unknown'; },
+  ]) {
+    const f = trail(t, { content: lightsOutContent(), beforeScript });
+    await f.start(); await f.advance(100);
+    assert.equal(f.clicks(), 0, f.status()); assert.equal(f.state.requests.length, 0);
+    assert.match(f.status(), /Lights Out board is unrecognized/);
+  }
+});
+
+test('frozen lamps and Stop during filling cannot submit a Lights Out answer', async t => {
+  const frozen = trail(t, { content: lightsOutContent(), beforeScript(w) {
+    const grid = w.document.getElementById('lights');
+    grid.replaceChildren(...Array.from(grid.children, b => b.cloneNode(true)));
+  } });
+  await frozen.start(); await frozen.advance(100);
+  assert.equal(frozen.state.requests.length, 0); assert.match(frozen.status(), /controls did not accept/);
+  const stopped = trail(t, { content: lightsOutContent(), wire(w) {
+    w.document.querySelector('#lights button[data-i="3"]').addEventListener('click', () =>
+      w.document.getElementById('dankscape-gather-assistant').shadowRoot.getElementById('stop').click());
+  } });
+  await stopped.start(); await stopped.advance(100);
+  assert.equal(stopped.state.requests.length, 0);
+});
+
+test('non-unique nonograms submit a picture satisfying every printed run, including the live three-solution board', async t => {
+  for (const [rows, columns] of [
+    [[[1], [1]], [[1], [1]]],
+    [[[2], [1], [1, 1], [1, 1], [2, 1]], [[3], [1, 1], [1, 1], [2], [1]]],
+  ]) {
+    const f = trail(t, { rows, columns });
+    await f.start(); await f.advance(100);
+    assert.equal(f.state.requests.length, 1, f.status());
+    const bits = f.state.requests[0].cells, n = rows.length;
+    assert.deepEqual(Array.from({ length: n }, (_, r) => runs(bits.slice(r * n, (r + 1) * n))), rows);
+    assert.deepEqual(Array.from({ length: n }, (_, c) => runs(Array.from({ length: n }, (_, r) => bits[r * n + c]).join(''))), columns);
+  }
+});
+
+test('Medium Codebreaker solves repeated, mixed, and high-rune codes within its ten-guess budget without repeats', async t => {
+  for (const secret of ['1122', '1663', '3633', '5555', '6666', '5656', '6655', '1234', '6543', '1256', '5612', '6262']) {
+    const f = trail(t, { content: codebreakerContent([], 6) });
+    const history = [];
+    await f.start(); await f.advance(100);
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      assert.equal(f.state.requests.length, attempt + 1, `${secret}: ${f.status()}`);
+      const guess = f.state.requests.at(-1).guess;
+      assert.match(guess, /^[1-6]{4}$/); assert.ok(!history.some(h => h.guess === guess));
+      assert.equal(f.queue().command.runes, 6); assert.equal(f.queue().command.limit, 10);
+      if (guess === secret) break;
+      history.push(runePegs(secret, guess));
+      f.respond(codebreakerContent(history, 6)); await f.advance(500);
+    }
+    assert.equal(f.state.requests.at(-1).guess, secret, f.status());
+    assert.ok(history.length < 10);
+    f.window.close(); await flush();
+  }
+});
+
+test('Medium Codebreaker resumes persisted feedback, honors the smaller final-attempt limit, and keeps older Easy checkpoints valid', async t => {
+  const first = trail(t, { content: codebreakerContent([], 6) });
+  await first.start({ actions: 9 }); await first.advance(100);
+  const session = first.session(), guess = first.state.requests[0].guess;
+  first.window.close(); await flush();
+  const next = trail(t, { session, content: codebreakerContent([runePegs('1663', guess)], 6) });
+  await next.advance(500);
+  assert.equal(next.state.requests[0].guess, '1344'); assert.equal(next.queue().completed, 1);
+  assert.equal(next.queue().config.actions, 9);
+  const ambiguous = trail(t, { content: codebreakerContent(Array(9).fill({ guess: '1122', exact: 1, misplaced: 0 }), 6) });
+  await ambiguous.start(); await ambiguous.advance(100); assert.equal(ambiguous.state.requests.length, 0);
+  const knownHistory = ['1122', '1122', '1122', '1122', '1122', '1122', '1344', '4524', '1636'].map(g => runePegs('1663', g));
+  const certain = trail(t, { content: codebreakerContent(knownHistory, 6) });
+  await certain.start(); await certain.advance(100); assert.equal(certain.state.requests[0].guess, '1663');
+  const easy = trail(t, { content: codebreakerContent() });
+  await easy.start(); await easy.advance(100);
+  const legacy = easy.queue(), easyGuess = easy.state.requests[0].guess;
+  delete legacy.command.runes; delete legacy.command.limit;
+  easy.window.close(); await flush();
+  const restored = trail(t, { session: { [KEY]: JSON.stringify(legacy) }, content: codebreakerContent([runePegs('3433', easyGuess)]) });
+  await restored.advance(500); assert.equal(restored.state.requests.length, 1);
+  assert.notEqual(restored.state.requests[0].guess, easyGuess);
+});
+
+test('changed Medium rune counts, limits, and saved metadata pause without a guess', async t => {
+  for (const beforeScript of [
+    w => { w.document.querySelector('#clue-form').previousElementSibling.textContent = 'A four-rune lock, 6 runes to choose from, repeats allowed. Each guess earns pegs: ● right rune, right place; ○ right rune, wrong place. 12 guesses before the lock resets.'; },
+    w => w.document.querySelector('[name="g2"] option:last-child').remove(),
+    w => { w.document.querySelector('#clue-form p:last-of-type').textContent = '8 guesses left before the lock resets.'; },
+  ]) {
+    const f = trail(t, { content: codebreakerContent([{ guess: '1122', exact: 1, misplaced: 0 }], 6), beforeScript });
+    await f.start(); await f.advance(100); assert.equal(f.state.requests.length, 0);
+  }
+  const f = trail(t, { content: codebreakerContent([], 6) }); await f.start(); await f.advance(100);
+  const saved = f.queue(); f.window.close(); await flush();
+  for (const change of [q => { q.command.runes = ']'; }, q => { q.command.limit = 12; }, q => { delete q.command.runes; }, q => { q.command.guess = '7777'; }]) {
+    const bad = structuredClone(saved); change(bad);
+    const next = trail(t, { session: { [KEY]: JSON.stringify(bad) }, content: codebreakerContent([], 6) });
+    await next.advance(500); assert.equal(next.state.requests.length, 0);
+    assert.match(next.status(), /invalid/);
+  }
+});
+
+test('all six live-accepted sayings decode without a declared key at every Caesar shift', async t => {
+  const sayings = ['NO CAPE WITHOUT A HUNDRED NIGHTS', 'THE DRAGON SLEEPS BENEATH THE EMBER PEAK',
+    'A SIGIL BOUND IS A SIGIL KEPT', 'THE INN KEEPS WHAT THE WILDS TAKE', 'FIVE GEMS SHINE ONLY WHEN CUT',
+    'THE FALCON SEES WHAT THE SQUIRE MISSES'];
+  for (const saying of sayings) for (let shift = 0; shift < 26; shift += 1) {
+    const f = trail(t, { content: cipherContent({ saying, shift, declared: false, tier: 'Medium' }),
+      read: url => { assert.notEqual(url.pathname, '/bestiary.php'); return null; } });
+    await f.start(); await f.advance(100);
+    assert.equal(f.state.requests[0]?.answer, saying, `${shift}: ${f.status()}`);
+    f.window.close(); await flush();
+  }
+});
+
+test('an unshifted unknown saying or altered cipher prompt pauses rather than guessing English', async t => {
+  for (const content of [
+    cipherContent({ saying: 'A NEW UNVERIFIED SAYING', shift: 6, declared: false, tier: 'Medium' }),
+    cipherContent({ declared: false, tier: 'Medium' }).replace('Write the true words.', 'Try any English words.'),
+  ]) {
+    const f = trail(t, { content }); await f.start(); await f.advance(100);
+    assert.equal(f.state.requests.length, 0); assert.match(f.status(), /no single verified answer/);
+  }
+});
+
+test('the two accepted semantic riddles submit exact answers without reading the Bestiary', async t => {
+  for (const [prompt, answer] of [
+    ['The more you take, the more you leave behind. What are they?', 'footsteps'],
+    ['I am not alive, but I grow; I have no lungs, but I need air; I have no mouth, but water kills me. What am I?', 'fire'],
+  ]) {
+    const f = trail(t, { content: clueContent({ type: 'Riddle', tier: 'Medium', prompt, body: '<input name="answer" placeholder="One word">' }),
+      read: url => { assert.notEqual(url.pathname, '/bestiary.php'); return null; } });
+    await f.start(); await f.advance(100); assert.equal(f.state.requests[0].answer, answer);
+  }
+});
+
+test('the new gem-cutting and mining deed wording selects the existing native activity routes', async t => {
+  for (const [prompt, expected] of [['Cut what glitters until it catches the lamplight just so.', 'craft.php?skill=jewelcrafting'],
+    ['Strike stone until it sings. The mountain keeps the next line.', 'gather.php?skill=mining']]) {
+    const f = trail(t, { content: clueContent({ tier: 'Medium', prompt, goal: 80 }),
+      read: url => url.pathname === '/craft.php' ? html(craftContent('jewelcrafting', [{ id: '107', name: 'Craft Silver Ring', materials: [{ name: 'Silver Bar', amount: 1, owned: 100 }] }])) : null });
+    await f.start(); await f.advance(500);
+    assert.equal(f.state.navigations[0], `https://dankscape.com/${expected}`, f.status());
+    assert.equal(f.state.requests.length, 0);
+  }
+});
+
+test('a Medium trail confirms Lights Out, rune feedback, saying submission and final reward with one original budget', async t => {
+  const f = trail(t, { content: lightsOutContent() });
+  await f.start({ actions: 20, minutes: 2 }); await f.advance(100);
+  assert.equal(f.state.requests.length, 1);
+  f.respond(codebreakerContent([], 6, { index: 2 })); await f.advance(500);
+  const history = [];
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const guess = f.state.requests.at(-1).guess;
+    if (guess === '3633') break;
+    history.push(runePegs('3633', guess)); f.respond(codebreakerContent(history, 6, { index: 2 })); await f.advance(500);
+  }
+  assert.equal(f.state.requests.at(-1).guess, '3633');
+  f.respond(cipherContent({ saying: 'FIVE GEMS SHINE ONLY WHEN CUT', declared: false, shift: 7, tier: 'Medium', index: 3 }));
+  await f.advance(500); assert.equal(f.state.requests.at(-1).answer, 'FIVE GEMS SHINE ONLY WHEN CUT');
+  f.respond(clueContent({ idle: true, tier: 'Medium' }), 'The trail ends at a buried casket: 26,100g and a sigil.'); await f.advance(500);
+  assert.equal(f.queue().trailsCompleted, 1); assert.equal(f.queue().deadline, 120000);
+  assert.equal(f.queue().config.actions, 20); assert.equal(f.queue().command, undefined);
+  assert.match(f.status(), /trail limit reached.*Rewards collected/);
 });

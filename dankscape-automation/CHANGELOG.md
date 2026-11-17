@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.15.0 — 2026-11-17
+
+- Solve and submit the observed 5×5 Lights Out boards through native lamp controls, choosing the fewest presses and confirming the dark board and press count. Reset existing manual presses through the native reset link.
+- Extend Codebreaker to Medium's six runes and ten guesses, including prior manual history and saved feedback continuation. Retain Easy's four-rune/twelve-guess format and older checkpoints. Changed limits, contradictory feedback and uncertain submissions still pause.
+- Decode undeclared-shift saying Ciphers against the six sayings accepted live; add the verified footsteps/fire riddles and gem-cutting/mining deed wording. Unknown sayings, riddles and puzzle formats remain manual.
+- Allow nonograms with multiple solutions when the chosen picture satisfies every printed row and column run, matching the live game's acceptance rule.
+- All 468 automated tests and syntax checks pass. Thirteen new cases cover observed boards, native-control failures, six-rune feedback, saved metadata, all 26 shifts of each known saying, deed routes and a complete Medium trail. The actual userscript completed Lights Out → Medium Codebreaker → Cipher → reward in the local browser, stopping at one trail with six confirmed submissions and no warning/error logs. Live native controls established these formats during the preceding 23 completed Medium trails; installed Tampermonkey execution of this update remains unverified.
+
 ## 1.14.0 — 2026-11-09
 
 - Add a Wilderness mode: enter or continue the current trip, hunt each native daily boss at its required depth, skip Slain today cards, reach depth 15, retreat to the Inn, and return to the stopped arena. Never target the nearby-player controls.

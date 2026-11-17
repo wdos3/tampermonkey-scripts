@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DankScape Gathering Assistant
 // @namespace    local.dankscape.gathering
-// @version      1.14.0
+// @version      1.15.0
 // @updateURL      https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/dankscape-automation/dankscape-gather.user.js
 // @downloadURL    https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/dankscape-automation/dankscape-gather.user.js
 // @description  Gathering, crafting, combat, raids, wilderness bosses, tasks, and clues with food, potions, and recovery.
@@ -18,7 +18,7 @@
   'use strict';
 
   const PANEL_ID = 'dankscape-gather-assistant';
-  const VERSION = '1.14.0';
+  const VERSION = '1.15.0';
   const existing = document.getElementById(PANEL_ID);
   if (existing?.shadowRoot?.getElementById('start')) return;
   existing?.remove();
@@ -283,6 +283,7 @@
     })();
     const POTION_STATS = { combat: 'Combat', attack: 'Attack', strength: 'Strength', defense: 'Defence', ranged: 'Ranged', magic: 'Magic' };
     const COMBAT_STATS = ['attack', 'strength', 'defense'];
+    const CODEBREAKER_LIMITS = { 4: 12, 6: 10 };
     const DIARY_TIERS = ['Easy', 'Medium', 'Hard', 'Extreme', 'Legendary', 'Insane'];
     const TASK_BOARDS = { quest: '/quests.php', slayer: '/slayer.php', diary: '/diaries.php', clue: '/clue.php' };
     const NUMBER_SETTINGS = {
@@ -1123,19 +1124,40 @@
       const patterns = hints => Array.from({ length: 2 ** size }, (_, mask) => mask.toString(2).padStart(size, '0'))
         .filter(bits => JSON.stringify((bits.match(/1+/g) || []).map(run => run.length)) === JSON.stringify(hints));
       const choices = rows.map(patterns);
-      const solutions = [];
+      let solution = null;
       let work = 0;
       function search(board, possibleColumns) {
-        if (++work > 100000 || solutions.length > 1) return;
-        if (board.length === size) { solutions.push(board.join('')); return; }
+        if (++work > 100000 || solution !== null) return;
+        if (board.length === size) { solution = board.join(''); return; }
         for (const bits of choices[board.length]) {
           const next = possibleColumns.map((patterns, col) => patterns.filter(pattern => pattern[board.length] === bits[col]));
           if (next.every(patterns => patterns.length)) search([...board, bits], next);
-          if (work > 100000 || solutions.length > 1) break;
+          if (work > 100000 || solution !== null) break;
         }
       }
       search([], columns.map(patterns));
-      return work <= 100000 && solutions.length === 1 ? solutions[0] : null;
+      // The live game accepts any picture satisfying all printed runs.
+      return work <= 100000 ? solution : null;
+    }
+
+    function solveLightsOut(initial) {
+      if (!/^[01]{25}$/.test(initial)) return null;
+      let best = null;
+      // Each first-row choice forces every later row: press below a lit lamp.
+      for (let mask = 0; mask < 32; mask += 1) {
+        const board = Array.from(initial, Number), moves = [];
+        const press = i => {
+          moves.push(i);
+          const adjacent = [i, i - 5, i + 5, ...(i % 5 ? [i - 1] : []), ...(i % 5 < 4 ? [i + 1] : [])];
+          for (const j of adjacent) if (j >= 0 && j < 25) board[j] ^= 1;
+        };
+        for (let col = 0; col < 5; col += 1) if ((mask >> col) & 1) press(col);
+        for (let row = 1; row < 5; row += 1) for (let col = 0; col < 5; col += 1) {
+          if (board[(row - 1) * 5 + col]) press(row * 5 + col);
+        }
+        if (board.every(lit => !lit) && (best === null || moves.length < best.length)) best = moves;
+      }
+      return best;
     }
 
     function solveSudoku(givens) {
@@ -1194,17 +1216,19 @@
     }
 
     function codebreakerPuzzle(step) {
-      if (!step || !/^Codebreaker$/i.test(step.type)
-        || step.prompt !== 'A four-rune lock, 4 runes to choose from, repeats allowed. Each guess earns pegs: ● right rune, right place; ○ right rune, wrong place. 12 guesses before the lock resets.') return null;
+      if (!step || !/^Codebreaker$/i.test(step.type)) return null;
+      const format = step.prompt.match(/^A four-rune lock, (4|6) runes to choose from, repeats allowed\. Each guess earns pegs: ● right rune, right place; ○ right rune, wrong place\. (12|10) guesses before the lock resets\.$/);
+      const runes = Number(format?.[1]), limit = Number(format?.[2]);
+      if (CODEBREAKER_LIMITS[runes] !== limit) return null;
       const { form } = step;
       const controls = Array.from(form.querySelectorAll('select'));
       const alphabet = Array.from(controls[0]?.options || [], option => ({ value: option.value, label: option.textContent.trim() }));
-      if (controls.length !== 4 || alphabet.length !== 4 || new Set(alphabet.map(option => option.label)).size !== 4
+      if (controls.length !== 4 || alphabet.length !== runes || new Set(alphabet.map(option => option.label)).size !== runes
         || alphabet.some((option, i) => option.value !== String(i + 1) || !option.label)
         || controls.some((control, i) => control.name !== `g${i}` || control.disabled
           || JSON.stringify(Array.from(control.options, option => ({ value: option.value, label: option.textContent.trim() }))) !== JSON.stringify(alphabet))
         || !form.querySelector('input[type="hidden"][name="guess"]#cb-guess')) return null;
-      const codes = Array.from({ length: 256 }, (_, n) => Array.from({ length: 4 }, (_, i) => String(1 + Math.floor(n / 4 ** (3 - i)) % 4)).join(''));
+      const codes = Array.from({ length: runes ** 4 }, (_, n) => Array.from({ length: 4 }, (_, i) => String(1 + Math.floor(n / runes ** (3 - i)) % runes)).join(''));
       const labels = new Map(codes.map(code => [Array.from(code, digit => alphabet[Number(digit) - 1].label).join(''), code]));
       if (labels.size !== codes.length) return null;
       const tables = form.querySelectorAll('table');
@@ -1219,21 +1243,31 @@
         history.push({ guess, score: (pegs.match(/●/g) || []).length * 5 + (pegs.match(/○/g) || []).length });
       }
       const remaining = Array.from(form.querySelectorAll('p'), p => p.textContent.trim()).filter(text => /guesses left/.test(text));
-      if (history.length >= 12 || (history.length ? remaining.length !== 1 || remaining[0] !== `${12 - history.length} guesses left before the lock resets.` : remaining.length)) return null;
-      return { controls, codes, history };
+      if (history.length >= limit || (history.length ? remaining.length !== 1 || remaining[0] !== `${limit - history.length} guesses left before the lock resets.` : remaining.length)) return null;
+      return { controls, codes, history, runes, limit };
     }
 
     function codebreakerScore(secret, guess) {
       let exact = 0, total = 0;
-      for (let i = 0; i < 4; i += 1) if (secret[i] === guess[i]) exact += 1;
-      for (const rune of ['1', '2', '3', '4']) total += Math.min(secret.split(rune).length - 1, guess.split(rune).length - 1);
+      const counts = Array(7).fill(0);
+      for (let i = 0; i < 4; i += 1) {
+        if (secret[i] === guess[i]) exact += 1;
+        counts[Number(secret[i])] += 1;
+      }
+      for (const rune of guess) {
+        const digit = Number(rune);
+        if (counts[digit] > 0) { total += 1; counts[digit] -= 1; }
+      }
       return exact * 5 + total - exact;
     }
 
     function solveCodebreaker(puzzle) {
       const candidates = puzzle.codes.filter(code => puzzle.history.every(entry => codebreakerScore(code, entry.guess) === entry.score));
       if (candidates.length === 1) return candidates[0];
-      if (!candidates.length || puzzle.history.length >= 11) return null;
+      if (!candidates.length || puzzle.history.length >= puzzle.limit - 1) return null;
+      // The standard six-rune opening partitions all 1,296 codes without a
+      // redundant full minimax search before any feedback exists.
+      if (puzzle.runes === 6 && puzzle.history.length === 0) return '1122';
       const possible = new Set(candidates);
       let best = null, worst = Infinity;
       // Minimize the largest remaining group, preferring a possible solution on ties.
@@ -1243,6 +1277,7 @@
         for (const code of candidates) {
           const score = codebreakerScore(code, guess);
           buckets.set(score, (buckets.get(score) || 0) + 1);
+          if (buckets.get(score) > worst) break;
         }
         const size = Math.max(...buckets.values());
         if (size < worst || (size === worst && possible.has(guess) && !possible.has(best))) { best = guess; worst = size; }
@@ -1277,9 +1312,34 @@
       if (/^Nonogram$/i.test(type)) {
         const puzzle = nonogramPuzzle();
         const answer = puzzle && solveNonogram(puzzle.rows, puzzle.columns);
-        if (!answer) throw new Error('No unique nonogram solution was found within the solver limit.');
+        if (!answer) throw new Error('No valid nonogram solution was found within the solver limit.');
         for (let i = 0; i < answer.length; i += 1) if (puzzle.output.value[i] !== answer[i]) puzzle.cells[i].click();
         if (puzzle.output.value !== answer) throw new Error('The nonogram controls did not accept the solution.');
+      } else if (/^Lights Out$/i.test(type)) {
+        const grid = form.querySelector('#lights'), initial = grid?.getAttribute('data-state');
+        const cells = Array.from(grid?.querySelectorAll('button') || []), count = form.querySelector('#lights-count');
+        const answer = solveLightsOut(initial);
+        if (prompt !== 'Five by five, every lamp you touch flips itself and its neighbours. Darken them all.'
+          || !answer || cells.length !== 25 || cells.some((cell, i) => cell.type !== 'button' || cell.dataset.i !== String(i) || cell.disabled)
+          || !form.querySelector('input[type="hidden"][name="presses"]#lights-presses') || !count || !/^\d+$/.test(count.textContent.trim())) {
+          throw new Error('The Lights Out board is unrecognized or has no solution.');
+        }
+        const visibleState = () => cells.map(cell => {
+          const background = cell.style.background.replace(/\s/g, '');
+          return background === 'var(--bg-deep,#1a120a)' && cell.style.boxShadow === 'none' ? '0'
+            : background === 'var(--brass-hi,#f0c860)' && cell.style.boxShadow && cell.style.boxShadow !== 'none' ? '1' : '?';
+        }).join('');
+        if (visibleState() !== initial || Number(count.textContent) !== 0) {
+          const reset = form.querySelector('a#lights-reset[href="#"]');
+          if (!reset) throw new Error('The edited Lights Out board cannot be reset through its native control.');
+          const navigating = ownNavigation;
+          ownNavigation = true;
+          try { reset.click(); }
+          finally { ownNavigation = navigating; }
+        }
+        if (visibleState() !== initial || Number(count.textContent) !== 0) throw new Error('The Lights Out reset was not confirmed.');
+        for (const i of answer) cells[i].click();
+        if (visibleState() !== '0'.repeat(25) || Number(count.textContent) !== answer.length) throw new Error('The Lights Out controls did not accept the solution.');
       } else if (/^Sudoku$/i.test(type)) {
         const cells = Array.from(form.querySelectorAll('#sudoku-grid input.sudoku-cell'));
         if (cells.length !== 81 || cells.some((cell, i) => cell.name !== `cells[${i}]` || (cell.readOnly && !/^[1-9]$/.test(cell.value)))) throw new Error('The Sudoku grid changed.');
@@ -1346,13 +1406,28 @@
         const shifts = Array.from(step.prompt.matchAll(/\bby\s+(\d+)\s+places\b/gi));
         const encoded = Array.from(step.form.querySelectorAll('p')).filter(p => p.style.fontFamily === 'monospace')
           .map(p => p.textContent.trim()).filter(text => /[A-Za-z]/.test(text));
-        if (shifts.length !== 1 || Number(shifts[0][1]) > 25 || encoded.length !== 1
+        if (encoded.length !== 1
           || !step.form.querySelector('input[name="answer"][placeholder="Write the decoded saying"]')) return null;
-        const shift = Number(shifts[0][1]);
-        return encoded[0].replace(/[A-Za-z]/g, letter => {
+        const decode = shift => encoded[0].replace(/[A-Za-z]/g, letter => {
           const base = letter >= 'a' ? 97 : 65;
           return String.fromCharCode(base + (letter.charCodeAt(0) - base - shift + 26) % 26);
         });
+        if (shifts.length === 1 && Number(shifts[0][1]) <= 25) return decode(Number(shifts[0][1]));
+        if (step.prompt !== 'A Caesar cipher hides a saying of the realm. Every letter was shifted by the same amount. Write the true words.') return null;
+        // These six sayings were accepted live. An unfamiliar plaintext must
+        // pause rather than rely on an English-likeness score or a guessed key.
+        const sayings = new Set(['NO CAPE WITHOUT A HUNDRED NIGHTS', 'THE DRAGON SLEEPS BENEATH THE EMBER PEAK',
+          'A SIGIL BOUND IS A SIGIL KEPT', 'THE INN KEEPS WHAT THE WILDS TAKE', 'FIVE GEMS SHINE ONLY WHEN CUT',
+          'THE FALCON SEES WHAT THE SQUIRE MISSES']);
+        const matches = Array.from({ length: 26 }, (_, shift) => decode(shift)).filter(text => sayings.has(text.toUpperCase()));
+        return matches.length === 1 ? matches[0] : null;
+      }
+      if (/^Riddle$/i.test(step.type)) {
+        const riddles = {
+          'The more you take, the more you leave behind. What are they?': 'footsteps',
+          'I am not alive, but I grow; I have no lungs, but I need air; I have no mouth, but water kills me. What am I?': 'fire',
+        };
+        if (Object.hasOwn(riddles, step.prompt)) return riddles[step.prompt];
       }
       const normalize = text => text.toLowerCase().replace(/[^a-z]/g, '');
       const candidates = clueFoes || [];
@@ -1394,10 +1469,16 @@
       if (value.command && (!['read', 'answer', 'guess'].includes(value.command.kind) || typeof value.command.signature !== 'string'
         || value.command.signature.length > 4000 || !['easy', 'medium', 'hard'].includes(value.command.tier)
         || !count(value.command.index) || !count(value.command.total))) return false;
-      if (value.command?.kind === 'guess' && (!/^[1-4]{4}$/.test(value.command.guess) || !Array.isArray(value.command.history)
-        || value.command.history.length >= 12 || !value.command.history.every(entry => /^[1-4]{4}$/.test(entry?.guess)
-          && Number.isInteger(entry.score) && entry.score >= 0 && entry.score < 20 && entry.score % 5 + Math.floor(entry.score / 5) <= 4)
-        || value.command.history.some(entry => entry.guess === value.command.guess))) return false;
+      if (value.command?.kind === 'guess') {
+        const runes = value.command.runes ?? 4, limit = value.command.limit ?? 12;
+        if (!Number.isInteger(runes) || CODEBREAKER_LIMITS[runes] !== limit) return false;
+        const code = new RegExp(`^[1-${runes}]{4}$`);
+        if (!code.test(value.command.guess)
+          || !Array.isArray(value.command.history) || value.command.history.length >= limit
+          || !value.command.history.every(entry => code.test(entry?.guess) && Number.isInteger(entry.score)
+            && entry.score >= 0 && entry.score < 20 && entry.score % 5 + Math.floor(entry.score / 5) <= 4)
+          || value.command.history.some(entry => entry.guess === value.command.guess)) return false;
+      }
       if (value.current === null) return true;
       const current = value.current;
       return Boolean(current && current.kind === 'deed' && ['arena', 'gather', 'craft', 'altar', 'shop'].includes(current.mode)
@@ -1430,7 +1511,8 @@
           : command.index === command.total && reward;
       if (command.kind === 'guess' && board.step?.signature === command.signature) {
         const puzzle = codebreakerPuzzle(board.step);
-        confirmed = Boolean(puzzle && puzzle.history.length === command.history.length + 1
+        confirmed = Boolean(puzzle && puzzle.runes === (command.runes ?? 4) && puzzle.limit === (command.limit ?? 12)
+          && puzzle.history.length === command.history.length + 1
           && JSON.stringify(puzzle.history.slice(0, -1)) === JSON.stringify(command.history)
           && puzzle.history.at(-1).guess === command.guess
           && puzzle.codes.some(code => puzzle.history.every(entry => codebreakerScore(code, entry.guess) === entry.score)));
@@ -1460,13 +1542,13 @@
       const rules = [
         [/\b(?:bones?|bury)\b|dead.*altar/i, 'altar', ''],
         [/bind.*rune.*gem|\b(?:enchant|enchanting|sigil|inscribe)\b/i, 'craft', 'enchanting'],
-        [/\b(?:facet|facets|jeweller|gem-cutting)\b|cut.*gem|gem.*cut|polish.*stone/i, 'craft', 'jewelcrafting'],
+        [/\b(?:facet|facets|jeweller|gem-cutting)\b|cut.*gem|gem.*cut|polish.*stone|cut what glitters/i, 'craft', 'jewelcrafting'],
         [/\b(?:anvil|hammer|smithing|forge|smelt)\b|shape metal/i, 'craft', 'smithing'],
         [/\b(?:notch|feather|shaft|fletching|bowstring)\b/i, 'craft', 'fletching'],
         [/\b(?:cook|cooking|pan)\b|flame meets flesh/i, 'craft', 'cooking'],
         [/\b(?:brew|alchemy|elixir|potion)\b/i, 'craft', 'alchemy'],
         [/\b(?:fell|felling|trunk|woodcutting|chop)\b/i, 'gather', 'woodcutting'],
-        [/\b(?:pickaxe|vein|ore|mining|mine)\b/i, 'gather', 'mining'],
+        [/\b(?:pickaxe|vein|ore|mining|mine)\b|strike stone/i, 'gather', 'mining'],
         [/\b(?:fish|fishing|hook|cast|fins|net)\b/i, 'gather', 'fishing'],
         [/\b(?:herb|herbs|herblore|pluck|leaves)\b/i, 'gather', 'herblore'],
         [/\b(?:slay|slaying|arena|foe|foes|blood|monsters?)\b/i, 'arena', ''],
@@ -1535,10 +1617,10 @@
         catch (error) { return stop(error.message); }
         if (!run?.active || !questQueue.active || !step.form.isConnected || clueBoard()?.step?.signature !== step.signature
           || !step.button || step.button.disabled) return stop('The Codebreaker changed before submission.');
-        return submitClueCommand(step.button, 'guess', step, step.tier, { guess, history: puzzle.history });
+        return submitClueCommand(step.button, 'guess', step, step.tier, { guess, history: puzzle.history, runes: puzzle.runes, limit: puzzle.limit });
       }
       const sayingCipher = /Cipher/i.test(step.type) && /saying of the realm/i.test(step.prompt);
-      if (/Anagram|Cipher|Riddle/i.test(step.type) && !sayingCipher && !clueFoes) {
+      if (/Anagram|Cipher|Riddle/i.test(step.type) && !sayingCipher && !clueFoes && !solveTextClue(step)) {
         status('Reading the Bestiary for this text clue…');
         return void readForClue(async read => {
           const page = await read('/bestiary.php');
