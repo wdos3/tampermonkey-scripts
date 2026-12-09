@@ -8,7 +8,7 @@ All four userscripts in one public repository. Each script is standalone; develo
 | Filester: Open Files in New Tabs | 1.1.3 | [Install](https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/filester-userscripts/filester-open-files-new-tab.user.js) | [Guide](filester-userscripts/README.md) |
 | Filester: Download All Files | 1.1.3 | [Install](https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/filester-userscripts/filester-download-all-files.user.js) | [Guide](filester-userscripts/README.md) |
 | Bunkr: Download All Files | 1.1.3 | [Install](https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/bunkr-userscripts/bunkr-download-all-files.user.js) | [Guide](bunkr-userscripts/README.md) |
-
+| Gofile: Folder & Mass Downloader | 1.2.0 | [Install](https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/gofile-userscripts/gofile-folder-downloader.user.js) | [Guide](gofile-userscripts/gofile-folder-downloader.user.js) |
 ## Install or migrate
 
 Install Tampermonkey, then open the desired **Install** link. If source text appears, paste the complete file into Tampermonkey's editor and save.
