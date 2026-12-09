@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DankScape Gathering Assistant
 // @namespace    local.dankscape.gathering
-// @version      1.15.0
+// @version      1.16.0
 // @updateURL      https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/dankscape-automation/dankscape-gather.user.js
 // @downloadURL    https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/dankscape-automation/dankscape-gather.user.js
 // @description  Gathering, crafting, combat, raids, wilderness bosses, tasks, and clues with food, potions, and recovery.
@@ -18,7 +18,7 @@
   'use strict';
 
   const PANEL_ID = 'dankscape-gather-assistant';
-  const VERSION = '1.15.0';
+  const VERSION = '1.16.0';
   const existing = document.getElementById(PANEL_ID);
   if (existing?.shadowRoot?.getElementById('start')) return;
   existing?.remove();
@@ -283,7 +283,11 @@
     })();
     const POTION_STATS = { combat: 'Combat', attack: 'Attack', strength: 'Strength', defense: 'Defence', ranged: 'Ranged', magic: 'Magic' };
     const COMBAT_STATS = ['attack', 'strength', 'defense'];
-    const CODEBREAKER_LIMITS = { 4: 12, 6: 10 };
+    const CODEBREAKER_FORMATS = {
+      easy: { runes: 4, limit: 12 },
+      medium: { runes: 6, limit: 10 },
+      hard: { runes: 6, limit: 8 },
+    };
     const DIARY_TIERS = ['Easy', 'Medium', 'Hard', 'Extreme', 'Legendary', 'Insane'];
     const TASK_BOARDS = { quest: '/quests.php', slayer: '/slayer.php', diary: '/diaries.php', clue: '/clue.php' };
     const NUMBER_SETTINGS = {
@@ -1217,9 +1221,9 @@
 
     function codebreakerPuzzle(step) {
       if (!step || !/^Codebreaker$/i.test(step.type)) return null;
-      const format = step.prompt.match(/^A four-rune lock, (4|6) runes to choose from, repeats allowed\. Each guess earns pegs: ● right rune, right place; ○ right rune, wrong place\. (12|10) guesses before the lock resets\.$/);
-      const runes = Number(format?.[1]), limit = Number(format?.[2]);
-      if (CODEBREAKER_LIMITS[runes] !== limit) return null;
+      const { runes, limit } = CODEBREAKER_FORMATS[step.tier];
+      const prompt = `A four-rune lock, ${runes} runes to choose from, repeats allowed. Each guess earns pegs: ● right rune, right place; ○ right rune, wrong place. ${limit} guesses before the lock resets.`;
+      if (step.prompt !== prompt) return null;
       const { form } = step;
       const controls = Array.from(form.querySelectorAll('select'));
       const alphabet = Array.from(controls[0]?.options || [], option => ({ value: option.value, label: option.textContent.trim() }));
@@ -1242,8 +1246,11 @@
           || pegs.length > 4) return null;
         history.push({ guess, score: (pegs.match(/●/g) || []).length * 5 + (pegs.match(/○/g) || []).length });
       }
-      const remaining = Array.from(form.querySelectorAll('p'), p => p.textContent.trim()).filter(text => /guesses left/.test(text));
-      if (history.length >= limit || (history.length ? remaining.length !== 1 || remaining[0] !== `${limit - history.length} guesses left before the lock resets.` : remaining.length)) return null;
+      const remaining = Array.from(form.querySelectorAll('p'), p => p.textContent.trim()).filter(text => /guess(?:es)? left/.test(text));
+      const expected = limit - history.length;
+      const validCount = remaining[0] === `${expected} guesses left before the lock resets.`
+        || (expected === 1 && remaining[0] === '1 guess left before the lock resets.');
+      if (expected < 1 || (history.length ? remaining.length !== 1 || !validCount : remaining.length)) return null;
       return { controls, codes, history, runes, limit };
     }
 
@@ -1414,11 +1421,10 @@
         });
         if (shifts.length === 1 && Number(shifts[0][1]) <= 25) return decode(Number(shifts[0][1]));
         if (step.prompt !== 'A Caesar cipher hides a saying of the realm. Every letter was shifted by the same amount. Write the true words.') return null;
-        // These six sayings were accepted live. An unfamiliar plaintext must
-        // pause rather than rely on an English-likeness score or a guessed key.
+        // Use sayings accepted by the game so a new plaintext pauses for review.
         const sayings = new Set(['NO CAPE WITHOUT A HUNDRED NIGHTS', 'THE DRAGON SLEEPS BENEATH THE EMBER PEAK',
           'A SIGIL BOUND IS A SIGIL KEPT', 'THE INN KEEPS WHAT THE WILDS TAKE', 'FIVE GEMS SHINE ONLY WHEN CUT',
-          'THE FALCON SEES WHAT THE SQUIRE MISSES']);
+          'THE FALCON SEES WHAT THE SQUIRE MISSES', 'THE BRASS KEY OPENS THE STONE DOOR']);
         const matches = Array.from({ length: 26 }, (_, shift) => decode(shift)).filter(text => sayings.has(text.toUpperCase()));
         return matches.length === 1 ? matches[0] : null;
       }
@@ -1426,6 +1432,13 @@
         const riddles = {
           'The more you take, the more you leave behind. What are they?': 'footsteps',
           'I am not alive, but I grow; I have no lungs, but I need air; I have no mouth, but water kills me. What am I?': 'fire',
+          'What can travel around the world while staying in a corner?': 'stamp',
+          'What has a neck but no head, and wears a cap?': 'bottle',
+          'What has cities but no houses, forests but no trees, and water but no fish?': 'map',
+          'Forward I am heavy; backward I am not. What am I?': 'ton',
+          'What belongs to you but is used more by others?': 'name',
+          'I speak without a mouth and hear without ears. I have no body, but I come alive with wind. What am I?': 'echo',
+          'What runs all around the realm but never moves?': 'wall',
         };
         if (Object.hasOwn(riddles, step.prompt)) return riddles[step.prompt];
       }
@@ -1471,7 +1484,8 @@
         || !count(value.command.index) || !count(value.command.total))) return false;
       if (value.command?.kind === 'guess') {
         const runes = value.command.runes ?? 4, limit = value.command.limit ?? 12;
-        if (!Number.isInteger(runes) || CODEBREAKER_LIMITS[runes] !== limit) return false;
+        const format = CODEBREAKER_FORMATS[value.command.tier];
+        if (runes !== format.runes || limit !== format.limit) return false;
         const code = new RegExp(`^[1-${runes}]{4}$`);
         if (!code.test(value.command.guess)
           || !Array.isArray(value.command.history) || value.command.history.length >= limit

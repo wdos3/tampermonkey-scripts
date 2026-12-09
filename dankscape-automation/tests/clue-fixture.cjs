@@ -1,6 +1,6 @@
 'use strict';
 
-function clueContent({ type = 'Deed', prompt = 'Give the dead their due at the Inn\'s altar; the bones know the way.', tier = 'Easy', index = 1, total = tier === 'Medium' ? 3 : 2, body = '', progress = 0, goal = 20, idle = false } = {}) {
+function clueContent({ type = 'Deed', prompt = 'Give the dead their due at the Inn\'s altar; the bones know the way.', tier = 'Easy', index = 1, total = { Easy: 2, Medium: 3, Hard: 4 }[tier], body = '', progress = 0, goal = 20, idle = false } = {}) {
   const read = `<form method="post"><input name="csrf" type="hidden" value="fixture-token"><input name="action" type="hidden" value="read"><button type="submit">📜 Read ${tier === 'Easy' ? 'an' : 'a'} ${tier} scroll</button></form>`;
   return `<h1>🗺️ Clue Trails</h1>${idle ? read : `<div class="card"><h3>Current trail (${tier}) — step ${index} of ${total} <span>${type}</span></h3><p>“${prompt}”</p>
     <form method="post" id="clue-form"><input name="csrf" type="hidden" value="fixture-token"><input name="action" type="hidden" value="answer">
@@ -27,9 +27,9 @@ function cipherContent({ saying = 'NO CAPE WITHOUT A HUNDRED NIGHTS', shift = 11
     body: `<p style="font-family:monospace">${encoded}</p><input name="answer" placeholder="Write the decoded saying">` });
 }
 
-function codebreakerContent(history = [], runeCount = 4, step = {}) {
-  const runes = ['🔥', '💧', '🌿', '⚡', '🌑', '✨'].slice(0, runeCount), limit = runeCount === 4 ? 12 : 10;
-  return clueContent({ type: 'Codebreaker', tier: runeCount === 6 ? 'Medium' : 'Easy', ...step,
+function codebreakerContent(history = [], runeCount = 4, { tier = runeCount === 6 ? 'Medium' : 'Easy', ...step } = {}) {
+  const runes = ['🔥', '💧', '🌿', '⚡', '🌑', '✨'].slice(0, runeCount), limit = { Easy: 12, Medium: 10, Hard: 8 }[tier];
+  return clueContent({ type: 'Codebreaker', tier, ...step,
     prompt: `A four-rune lock, ${runeCount} runes to choose from, repeats allowed. Each guess earns pegs: ● right rune, right place; ○ right rune, wrong place. ${limit} guesses before the lock resets.`,
     body: `<p>Runes: ${runes.map((rune, i) => `${i + 1}=${rune}`).join(' ')}</p><div>${Array.from({ length: 4 }, (_, i) => `<select name="g${i}">${runes.map((rune, j) => `<option value="${j + 1}">${rune}</option>`).join('')}</select>`).join('')}<input type="hidden" name="guess" id="cb-guess"></div>
       ${history.length ? `<table class="data"><thead><tr><th>#</th><th>Guess</th><th>Pegs</th></tr></thead><tbody>${history.map(({ guess, exact, misplaced }, i) => `<tr><td>${i + 1}</td><td>${Array.from(guess, digit => runes[Number(digit) - 1]).join('')}</td><td>${'●'.repeat(exact)}${'○'.repeat(misplaced)}</td></tr>`).join('')}</tbody></table><p>${limit - history.length} guesses left before the lock resets.</p>` : ''}`

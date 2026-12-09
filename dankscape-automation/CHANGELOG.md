@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.16.0 — 2026-12-10
+
+- Solve the Hard six-rune Codebreaker with its eight-guess limit. Confirm peg feedback before continuing a saved run and reserve the final guess for a uniquely identified code.
+- Recognize “The brass key opens the stone door” when a Cipher gives no shift. Submit the seven verified riddle answers: stamp, bottle, map, ton, name, echo, and wall.
+- All 471 automated tests and syntax checks pass. A simulated replay solved all 1,296 fresh Hard Codebreakers in at most five guesses. Regression tests exercise native form submission, reloads, the final guess, all Caesar shifts and all nine known riddles.
+
 ## 1.15.0 — 2026-11-17
 
 - Solve and submit the observed 5×5 Lights Out boards through native lamp controls, choosing the fewest presses and confirming the dark board and press count. Reset existing manual presses through the native reset link.

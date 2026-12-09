@@ -716,24 +716,70 @@ test('non-unique nonograms submit a picture satisfying every printed run, includ
   }
 });
 
-test('Medium Codebreaker solves repeated, mixed, and high-rune codes within its ten-guess budget without repeats', async t => {
+for (const [tier, limit] of [['Medium', 10], ['Hard', 8]]) test(`${tier} Codebreaker solves repeat-allowed six-rune codes within ${limit} guesses`, async t => {
+  const board = history => codebreakerContent(history, 6, { tier });
   for (const secret of ['1122', '1663', '3633', '5555', '6666', '5656', '6655', '1234', '6543', '1256', '5612', '6262']) {
-    const f = trail(t, { content: codebreakerContent([], 6) });
+    const f = trail(t, { content: board([]) });
     const history = [];
     await f.start(); await f.advance(100);
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+    for (let attempt = 0; attempt < limit; attempt += 1) {
       assert.equal(f.state.requests.length, attempt + 1, `${secret}: ${f.status()}`);
       const guess = f.state.requests.at(-1).guess;
       assert.match(guess, /^[1-6]{4}$/); assert.ok(!history.some(h => h.guess === guess));
-      assert.equal(f.queue().command.runes, 6); assert.equal(f.queue().command.limit, 10);
+      assert.equal(f.queue().command.runes, 6); assert.equal(f.queue().command.limit, limit);
       if (guess === secret) break;
       history.push(runePegs(secret, guess));
-      f.respond(codebreakerContent(history, 6)); await f.advance(500);
+      f.respond(board(history)); await f.advance(500);
     }
     assert.equal(f.state.requests.at(-1).guess, secret, f.status());
-    assert.ok(history.length < 10);
+    assert.ok(history.length < limit);
     f.window.close(); await flush();
   }
+});
+
+test('Hard Codebreaker resumes confirmed feedback with its original budgets and rejects a changed tier limit', async t => {
+  const board = history => codebreakerContent(history, 6, { tier: 'Hard', index: 2 });
+  const first = trail(t, { content: board([]) });
+  await first.start({ actions: 11, minutes: 2 }); await first.advance(100);
+  const saved = first.queue(), session = first.session(), guess = first.state.requests[0].guess;
+  first.window.close(); await flush();
+  const feedback = board([runePegs('1663', guess)]);
+  const restored = trail(t, { content: feedback, session });
+  await restored.advance(500);
+  assert.equal(restored.queue().command.tier, 'hard');
+  assert.equal(restored.queue().command.limit, 8);
+  assert.equal(restored.queue().completed, 1);
+  assert.equal(restored.queue().config.actions, 11);
+  assert.equal(restored.queue().deadline, saved.deadline);
+  assert.notEqual(restored.state.requests[0].guess, guess);
+
+  const changed = trail(t, { content: feedback.replace('8 guesses before the lock resets.', '10 guesses before the lock resets.') });
+  await changed.start(); await changed.advance(100);
+  assert.equal(changed.state.requests.length, 0);
+  assert.match(changed.status(), /Codebreaker controls.*unrecognized/);
+
+  saved.command.limit = 10;
+  const invalid = trail(t, { content: feedback, session: { [KEY]: JSON.stringify(saved) } });
+  await invalid.advance(500);
+  assert.equal(invalid.state.requests.length, 0);
+  assert.match(invalid.status(), /invalid/);
+});
+
+test('Hard Codebreaker uses the eighth guess only when the peg history identifies the answer', async t => {
+  const history = ['1122', '1122', '1122', '1122', '1344', '4524', '1636'].map(guess => runePegs('1663', guess));
+  const board = prior => codebreakerContent(prior, 6, { tier: 'Hard', index: 4 });
+  const ambiguous = trail(t, { content: board(Array(7).fill(history[0])) });
+  await ambiguous.start(); await ambiguous.advance(100);
+  assert.equal(ambiguous.state.requests.length, 0);
+  assert.match(ambiguous.status(), /close to a reset/);
+
+  const certain = trail(t, { content: board(history).replace('1 guesses left', '1 guess left') });
+  await certain.start(); await certain.advance(100);
+  assert.equal(certain.state.requests[0].guess, '1663');
+  certain.respond(clueContent({ tier: 'Hard', idle: true }), 'The trail ends at a buried casket: 66,100g.');
+  await certain.advance(500);
+  assert.equal(certain.queue().trailsCompleted, 1);
+  assert.equal(certain.state.requests.length, 1);
 });
 
 test('Medium Codebreaker resumes persisted feedback, honors the smaller final-attempt limit, and keeps older Easy checkpoints valid', async t => {
@@ -779,10 +825,10 @@ test('changed Medium rune counts, limits, and saved metadata pause without a gue
   }
 });
 
-test('all six live-accepted sayings decode without a declared key at every Caesar shift', async t => {
+test('all seven live-accepted sayings decode without a declared key at every Caesar shift', async t => {
   const sayings = ['NO CAPE WITHOUT A HUNDRED NIGHTS', 'THE DRAGON SLEEPS BENEATH THE EMBER PEAK',
     'A SIGIL BOUND IS A SIGIL KEPT', 'THE INN KEEPS WHAT THE WILDS TAKE', 'FIVE GEMS SHINE ONLY WHEN CUT',
-    'THE FALCON SEES WHAT THE SQUIRE MISSES'];
+    'THE FALCON SEES WHAT THE SQUIRE MISSES', 'THE BRASS KEY OPENS THE STONE DOOR'];
   for (const saying of sayings) for (let shift = 0; shift < 26; shift += 1) {
     const f = trail(t, { content: cipherContent({ saying, shift, declared: false, tier: 'Medium' }),
       read: url => { assert.notEqual(url.pathname, '/bestiary.php'); return null; } });
@@ -802,10 +848,17 @@ test('an unshifted unknown saying or altered cipher prompt pauses rather than gu
   }
 });
 
-test('the two accepted semantic riddles submit exact answers without reading the Bestiary', async t => {
+test('the nine verified riddles submit exact answers without reading the Bestiary', async t => {
   for (const [prompt, answer] of [
     ['The more you take, the more you leave behind. What are they?', 'footsteps'],
     ['I am not alive, but I grow; I have no lungs, but I need air; I have no mouth, but water kills me. What am I?', 'fire'],
+    ['What can travel around the world while staying in a corner?', 'stamp'],
+    ['What has a neck but no head, and wears a cap?', 'bottle'],
+    ['What has cities but no houses, forests but no trees, and water but no fish?', 'map'],
+    ['Forward I am heavy; backward I am not. What am I?', 'ton'],
+    ['What belongs to you but is used more by others?', 'name'],
+    ['I speak without a mouth and hear without ears. I have no body, but I come alive with wind. What am I?', 'echo'],
+    ['What runs all around the realm but never moves?', 'wall'],
   ]) {
     const f = trail(t, { content: clueContent({ type: 'Riddle', tier: 'Medium', prompt, body: '<input name="answer" placeholder="One word">' }),
       read: url => { assert.notEqual(url.pathname, '/bestiary.php'); return null; } });
