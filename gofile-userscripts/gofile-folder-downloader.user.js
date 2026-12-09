@@ -1,18 +1,20 @@
 // ==UserScript==
 // @name         Gofile Folder & Mass Downloader
 // @namespace    https://gofile.io/
-// @version      1.2.0
-// @description  Mass download Gofile folders (including multi-page folders and server-busy bypass/skip) and automatically save any Gofile download inside a subfolder named after the Gofile folder in your Downloads directory.
+// @version      1.4.0
+// @description  Mass download Gofile folders (including multi-page folders, total folder size display, failed-file logging/retry, and server-busy bypass/skip) and automatically save any Gofile download inside a subfolder named after the Gofile folder in your Downloads directory.
 // @author       Gemini
 // @match        https://gofile.io/d/*
 // @match        https://*.gofile.io/d/*
 // @grant        GM_download
+// @grant        GM_xmlhttpRequest
 // @grant        GM_addStyle
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        unsafeWindow
 // @connect      gofile.io
 // @connect      *.gofile.io
+// @connect      *
 // @downloadURL  https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/gofile-userscripts/gofile-folder-downloader.user.js
 // @updateURL    https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/gofile-userscripts/gofile-folder-downloader.user.js
 // @run-at       document-start
@@ -41,6 +43,7 @@
         contentsById: new Map(), // contentId -> merged folder node from API
         fullyPagedIds: new Set(),
         files: [],               // flattened list of { id, name, rawName, size, link, serverBusy, folderPath, relPath, status, progress, error, selected, handle }
+        failedLog: [],           // array of { id, relPath, error, time }
         isScanning: false,
         isDownloading: false,
         isPaused: false,
@@ -48,6 +51,8 @@
         interceptIndividual: GM_getValue('gf_intercept_individual', true),
         includeSubfolders: GM_getValue('gf_include_subfolders', true),
         skipServerBusy: GM_getValue('gf_skip_server_busy', false),
+        silentMode: Boolean(GM_getValue('gf_silent_mode', false)),
+        silentDirHandle: null,
         collapsed: GM_getValue('gf_collapsed', false),
         activeDownloads: 0,
         lastErrorBanner: ''
@@ -57,10 +62,16 @@
         root: null,
         body: null,
         folderLabel: null,
+        folderSizeLabel: null,
         summaryLabel: null,
+        progressStats: null,
+        overallBar: null,
         list: null,
+        failedBox: null,
+        failedList: null,
         banner: null,
         btnDownloadAll: null,
+        btnRetryFailed: null,
         btnPause: null,
         btnCancel: null,
         btnRefresh: null,
@@ -147,6 +158,31 @@
         return merged;
     }
 
+    function recordFailedFile(fileItem, errorMessage) {
+        const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        const existingIdx = state.failedLog.findIndex((entry) => entry.id === fileItem.id);
+        const entry = {
+            id: fileItem.id,
+            relPath: fileItem.relPath,
+            error: errorMessage,
+            time
+        };
+        if (existingIdx >= 0) {
+            state.failedLog[existingIdx] = entry;
+        } else {
+            state.failedLog.push(entry);
+        }
+        renderFailedLog();
+    }
+
+    function removeFailedLogEntry(fileId) {
+        const next = state.failedLog.filter((entry) => entry.id !== fileId);
+        if (next.length !== state.failedLog.length) {
+            state.failedLog = next;
+            renderFailedLog();
+        }
+    }
+
     // =========================================================================
     // Network Hooks (Capture Gofile API responses passively)
     // =========================================================================
@@ -185,7 +221,6 @@
                 rebuildFileListFromCache();
             }
 
-            // If Gofile's own UI loaded page 1 of a multi-page folder, auto-fetch remaining pages
             const meta = json.metadata || {};
             if ((meta.hasNextPage === true || Number(meta.totalPages) > 1) && node.id && !state.fullyPagedIds.has(node.id)) {
                 setTimeout(() => {
@@ -447,7 +482,151 @@
     // =========================================================================
     // Download Engine (GM_download into <Downloads>/<FolderName>/<FileName>)
     // =========================================================================
+    // =========================================================================
+    // Silent Direct-to-Disk Helpers (File System Access API + GM_xmlhttpRequest)
+    // =========================================================================
+    async function ensureSilentDirectory() {
+        if (typeof pageWindow.showDirectoryPicker !== 'function' && typeof window.showDirectoryPicker !== 'function') {
+            throw new Error('Silent mode requires a Chromium browser with File System Access API (showDirectoryPicker).');
+        }
+        if (!state.silentDirHandle) {
+            const picker = window.showDirectoryPicker || pageWindow.showDirectoryPicker;
+            state.silentDirHandle = await picker({
+                id: 'gofile-downloads',
+                mode: 'readwrite',
+                startIn: 'downloads'
+            });
+        }
+        return state.silentDirHandle;
+    }
+
+    async function getNestedDirHandle(rootDir, folderPath) {
+        let current = rootDir;
+        const segments = String(folderPath || '').split('/').filter(Boolean);
+        for (const seg of segments) {
+            current = await current.getDirectoryHandle(seg, { create: true });
+        }
+        return current;
+    }
+
+    async function getUniqueFileHandle(dirHandle, filename) {
+        const dotIdx = filename.lastIndexOf('.');
+        const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+        const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+        let candidate = filename;
+        for (let counter = 1; counter < 1000; counter++) {
+            try {
+                await dirHandle.getFileHandle(candidate, { create: false });
+                candidate = `${stem} (${counter})${ext}`;
+            } catch (err) {
+                if (err?.name === 'NotFoundError') {
+                    return dirHandle.getFileHandle(candidate, { create: true });
+                }
+                throw err;
+            }
+        }
+        return dirHandle.getFileHandle(candidate, { create: true });
+    }
+
+    function downloadSingleFileSilent(fileItem) {
+        return new Promise((resolve) => {
+            fileItem.status = 'downloading';
+            fileItem.progress = 0;
+            fileItem.error = '';
+            renderRow(fileItem);
+            updateSummary();
+
+            ensureSilentDirectory()
+                .then((rootDir) => getNestedDirHandle(rootDir, fileItem.folderPath))
+                .then((targetDir) => {
+                    const req = GM_xmlhttpRequest({
+                        method: 'GET',
+                        url: fileItem.link,
+                        responseType: 'blob',
+                        timeout: 0,
+                        onprogress: (ev) => {
+                            if (ev && ev.total > 0) {
+                                fileItem.progress = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+                                renderRow(fileItem);
+                            }
+                        },
+                        onload: async (resp) => {
+                            try {
+                                if (resp.status < 200 || resp.status >= 300 || !resp.response) {
+                                    throw new Error(`HTTP ${resp.status || 'error'}`);
+                                }
+                                const fileHandle = await getUniqueFileHandle(targetDir, fileItem.name);
+                                const writable = await fileHandle.createWritable();
+                                await writable.write(resp.response);
+                                await writable.close();
+
+                                fileItem.status = 'done';
+                                fileItem.progress = 100;
+                                fileItem.error = '';
+                                fileItem.handle = null;
+                                removeFailedLogEntry(fileItem.id);
+                                renderRow(fileItem);
+                                renderControls();
+                                updateSummary();
+                                resolve(true);
+                            } catch (err) {
+                                const msg = err?.message || 'Disk write failed';
+                                fileItem.status = 'error';
+                                fileItem.error = msg;
+                                fileItem.handle = null;
+                                recordFailedFile(fileItem, msg);
+                                renderRow(fileItem);
+                                renderControls();
+                                updateSummary();
+                                resolve(false);
+                            }
+                        },
+                        onerror: (err) => {
+                            const reason = err?.error || err?.statusText || 'Network error';
+                            const msg = fileItem.serverBusy ? `Server busy / unavailable (${reason})` : `Silent download error: ${reason}`;
+                            fileItem.status = 'error';
+                            fileItem.error = msg;
+                            fileItem.handle = null;
+                            recordFailedFile(fileItem, msg);
+                            renderRow(fileItem);
+                            renderControls();
+                            updateSummary();
+                            resolve(false);
+                        },
+                        ontimeout: () => {
+                            const msg = fileItem.serverBusy ? 'Server busy (timed out)' : 'Silent download timed out.';
+                            fileItem.status = 'error';
+                            fileItem.error = msg;
+                            fileItem.handle = null;
+                            recordFailedFile(fileItem, msg);
+                            renderRow(fileItem);
+                            renderControls();
+                            updateSummary();
+                            resolve(false);
+                        }
+                    });
+                    fileItem.handle = req || null;
+                })
+                .catch((err) => {
+                    const msg = err?.message || 'Silent mode folder access failed.';
+                    fileItem.status = 'error';
+                    fileItem.error = msg;
+                    fileItem.handle = null;
+                    recordFailedFile(fileItem, msg);
+                    state.lastErrorBanner = msg;
+                    renderBanner();
+                    renderRow(fileItem);
+                    renderControls();
+                    updateSummary();
+                    resolve(false);
+                });
+        });
+    }
+
     function downloadSingleFile(fileItem) {
+        if (state.silentMode) {
+            return downloadSingleFileSilent(fileItem);
+        }
         return new Promise((resolve) => {
             fileItem.status = 'downloading';
             fileItem.progress = 0;
@@ -471,40 +650,52 @@
                     onload: () => {
                         fileItem.status = 'done';
                         fileItem.progress = 100;
+                        fileItem.error = '';
                         fileItem.handle = null;
+                        removeFailedLogEntry(fileItem.id);
                         renderRow(fileItem);
+                        renderControls();
                         updateSummary();
                         resolve(true);
                     },
                     onerror: (err) => {
                         const reason = err?.error || err?.message || 'Download failed';
-                        fileItem.status = 'error';
-                        fileItem.error = fileItem.serverBusy
+                        const msg = fileItem.serverBusy
                             ? `Server busy / unavailable (${reason})`
                             : mapGmDownloadError(reason);
+                        fileItem.status = 'error';
+                        fileItem.error = msg;
                         fileItem.handle = null;
+                        recordFailedFile(fileItem, msg);
                         if (reason === 'not_enabled' || reason === 'not_whitelisted' || reason === 'not_permitted' || reason === 'not_supported') {
-                            state.lastErrorBanner = fileItem.error;
+                            state.lastErrorBanner = msg;
                             renderBanner();
                         }
                         renderRow(fileItem);
+                        renderControls();
                         updateSummary();
                         resolve(false);
                     },
                     ontimeout: () => {
+                        const msg = fileItem.serverBusy ? 'Server busy (timed out)' : 'Download timed out.';
                         fileItem.status = 'error';
-                        fileItem.error = fileItem.serverBusy ? 'Server busy (timed out)' : 'Download timed out.';
+                        fileItem.error = msg;
                         fileItem.handle = null;
+                        recordFailedFile(fileItem, msg);
                         renderRow(fileItem);
+                        renderControls();
                         updateSummary();
                         resolve(false);
                     }
                 });
                 fileItem.handle = handle || null;
             } catch (err) {
+                const msg = err?.message || 'GM_download threw an error.';
                 fileItem.status = 'error';
-                fileItem.error = err?.message || 'GM_download threw an error.';
+                fileItem.error = msg;
+                recordFailedFile(fileItem, msg);
                 renderRow(fileItem);
+                renderControls();
                 updateSummary();
                 resolve(false);
             }
@@ -527,6 +718,15 @@
     }
 
     async function startMassDownload() {
+        if (state.silentMode && !state.silentDirHandle) {
+            try {
+                await ensureSilentDirectory();
+            } catch (err) {
+                state.lastErrorBanner = err?.message || 'Folder selection cancelled.';
+                renderBanner();
+                return;
+            }
+        }
         if (state.files.length === 0) {
             await scanAllFolders();
         }
@@ -551,6 +751,30 @@
         state.isPaused = false;
         renderUI();
 
+        processDownloadQueue();
+    }
+
+    async function retryFailedDownloads() {
+        if (state.silentMode && !state.silentDirHandle) {
+            try {
+                await ensureSilentDirectory();
+            } catch (err) {
+                state.lastErrorBanner = err?.message || 'Folder selection cancelled.';
+                renderBanner();
+                return;
+            }
+        }
+        const failedTargets = state.files.filter((f) => f.status === 'error');
+        if (failedTargets.length === 0) return;
+
+        for (const f of failedTargets) {
+            f.status = 'queued';
+            f.progress = 0;
+            f.error = '';
+        }
+        state.isDownloading = true;
+        state.isPaused = false;
+        renderUI();
         processDownloadQueue();
     }
 
@@ -683,7 +907,7 @@
                 position: fixed;
                 right: 16px;
                 bottom: 16px;
-                width: 400px;
+                width: 410px;
                 max-width: calc(100vw - 32px);
                 background: #141824;
                 color: #e6ebf5;
@@ -728,6 +952,8 @@
                 display: flex;
                 flex-direction: column;
                 gap: 10px;
+                max-height: calc(100vh - 80px);
+                overflow-y: auto;
             }
             #gf-dl-body.collapsed {
                 display: none;
@@ -765,6 +991,14 @@
             .gf-btn-primary:hover:not(:disabled) {
                 background: #3b7bff;
             }
+            .gf-btn-warn {
+                background: #9e5f11;
+                border-color: #c2781c;
+                color: #fff;
+            }
+            .gf-btn-warn:hover:not(:disabled) {
+                background: #b56e16;
+            }
             .gf-btn-danger {
                 background: #8b2635;
                 border-color: #a63243;
@@ -781,7 +1015,7 @@
                 display: none;
             }
             #gf-dl-list {
-                max-height: 230px;
+                max-height: 200px;
                 overflow-y: auto;
                 border: 1px solid #262e45;
                 border-radius: 8px;
@@ -824,9 +1058,10 @@
                 display: flex;
                 justify-content: space-between;
                 margin-top: 2px;
+                gap: 6px;
             }
             .gf-progress-track {
-                height: 3px;
+                height: 4px;
                 background: #22293d;
                 border-radius: 2px;
                 margin-top: 4px;
@@ -837,6 +1072,23 @@
                 background: #3fb950;
                 width: 0%;
                 transition: width 0.15s linear;
+            }
+            #gf-dl-failed-box {
+                display: none;
+                border: 1px solid #7d2d39;
+                background: #221318;
+                border-radius: 8px;
+                padding: 8px 10px;
+            }
+            #gf-dl-failed-list {
+                max-height: 100px;
+                overflow-y: auto;
+                margin-top: 6px;
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+                font-size: 11px;
+                color: #f8b4bc;
             }
             .gf-settings {
                 display: flex;
@@ -888,25 +1140,42 @@
                     <div style="min-width:0;flex:1;">
                         <div style="font-size:11px;color:#8e9bb8;">Save to Downloads subfolder:</div>
                         <div id="gf-dl-folder" style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Detecting folder...</div>
+                        <div id="gf-dl-folder-size" style="font-size:11.5px;color:#66d98e;font-weight:600;margin-top:2px;">Total folder size: 0 B</div>
                     </div>
                     <button id="gf-dl-refresh" class="gf-btn" title="Rescan Gofile folder & all pages">↻ Scan</button>
                 </div>
 
                 <div id="gf-dl-banner"></div>
 
+                <div>
+                    <div id="gf-dl-progress-stats" style="font-size:11.5px;color:#b8c4e0;">0 completed · 0 failed · 0 pending</div>
+                    <div class="gf-progress-track" style="height:5px;margin-top:5px;">
+                        <div id="gf-dl-overall-bar" class="gf-progress-bar"></div>
+                    </div>
+                </div>
+
                 <div class="gf-row">
                     <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;">
                         <input type="checkbox" id="gf-dl-chk-all" checked />
                         <span id="gf-dl-summary">0 files</span>
                     </label>
-                    <div style="display:flex;gap:6px;">
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
                         <button id="gf-dl-start" class="gf-btn gf-btn-primary">Download All</button>
+                        <button id="gf-dl-retry-failed" class="gf-btn gf-btn-warn" style="display:none;">Retry Failed (0)</button>
                         <button id="gf-dl-pause" class="gf-btn" disabled>Pause</button>
                         <button id="gf-dl-cancel" class="gf-btn gf-btn-danger" disabled>Cancel</button>
                     </div>
                 </div>
 
                 <div id="gf-dl-list"></div>
+
+                <div id="gf-dl-failed-box">
+                    <div class="gf-row">
+                        <strong style="font-size:11.5px;color:#ffd5da;">Failed Downloads Log</strong>
+                        <button id="gf-dl-clear-log" class="gf-btn" style="padding:2px 7px;font-size:11px;">Clear</button>
+                    </div>
+                    <div id="gf-dl-failed-list"></div>
+                </div>
 
                 <div class="gf-settings">
                     <label>
@@ -920,6 +1189,10 @@
                     <label>
                         <span>Skip "Server busy" files</span>
                         <input type="checkbox" id="gf-dl-skip-busy" ${state.skipServerBusy ? 'checked' : ''} />
+                    </label>
+                    <label>
+                        <span>Silent mode (no download popup)</span>
+                        <input type="checkbox" id="gf-dl-silent" ${state.silentMode ? 'checked' : ''} />
                     </label>
                     <label>
                         <span>Max concurrent downloads (1–50)</span>
@@ -937,10 +1210,16 @@
         uiRefs.root = panel;
         uiRefs.body = panel.querySelector('#gf-dl-body');
         uiRefs.folderLabel = panel.querySelector('#gf-dl-folder');
+        uiRefs.folderSizeLabel = panel.querySelector('#gf-dl-folder-size');
         uiRefs.summaryLabel = panel.querySelector('#gf-dl-summary');
+        uiRefs.progressStats = panel.querySelector('#gf-dl-progress-stats');
+        uiRefs.overallBar = panel.querySelector('#gf-dl-overall-bar');
         uiRefs.list = panel.querySelector('#gf-dl-list');
+        uiRefs.failedBox = panel.querySelector('#gf-dl-failed-box');
+        uiRefs.failedList = panel.querySelector('#gf-dl-failed-list');
         uiRefs.banner = panel.querySelector('#gf-dl-banner');
         uiRefs.btnDownloadAll = panel.querySelector('#gf-dl-start');
+        uiRefs.btnRetryFailed = panel.querySelector('#gf-dl-retry-failed');
         uiRefs.btnPause = panel.querySelector('#gf-dl-pause');
         uiRefs.btnCancel = panel.querySelector('#gf-dl-cancel');
         uiRefs.btnRefresh = panel.querySelector('#gf-dl-refresh');
@@ -956,8 +1235,13 @@
 
         uiRefs.btnRefresh.addEventListener('click', () => scanAllFolders());
         uiRefs.btnDownloadAll.addEventListener('click', () => startMassDownload());
+        uiRefs.btnRetryFailed.addEventListener('click', () => retryFailedDownloads());
         uiRefs.btnPause.addEventListener('click', () => togglePause());
         uiRefs.btnCancel.addEventListener('click', () => cancelAllDownloads());
+        panel.querySelector('#gf-dl-clear-log').addEventListener('click', () => {
+            state.failedLog = [];
+            renderFailedLog();
+        });
 
         uiRefs.chkAll.addEventListener('change', (e) => {
             const checked = e.target.checked;
@@ -974,6 +1258,12 @@
             state.includeSubfolders = e.target.checked;
             GM_setValue('gf_include_subfolders', state.includeSubfolders);
             scanAllFolders();
+        });
+
+        panel.querySelector('#gf-dl-silent').addEventListener('change', (e) => {
+            state.silentMode = e.target.checked;
+            GM_setValue('gf_silent_mode', state.silentMode);
+            updateSummary();
         });
 
         panel.querySelector('#gf-dl-skip-busy').addEventListener('change', (e) => {
@@ -1024,24 +1314,60 @@
         }
     }
 
+    function renderFailedLog() {
+        if (!uiRefs.failedBox || !uiRefs.failedList) return;
+        if (state.failedLog.length === 0) {
+            uiRefs.failedBox.style.display = 'none';
+            uiRefs.failedList.innerHTML = '';
+            return;
+        }
+        uiRefs.failedBox.style.display = 'block';
+        uiRefs.failedList.innerHTML = '';
+        for (const entry of state.failedLog) {
+            const item = document.createElement('div');
+            item.textContent = `[${entry.time}] ${entry.relPath} — ${entry.error}`;
+            uiRefs.failedList.appendChild(item);
+        }
+    }
+
     function updateSummary() {
         if (!uiRefs.root) return;
         const badge = uiRefs.root.querySelector('#gf-dl-badge');
         if (badge) badge.textContent = String(state.files.length);
 
+        const totalFolderBytes = state.files.reduce((acc, f) => acc + f.size, 0);
+
         if (uiRefs.folderLabel) {
+            const baseDir = state.silentMode
+                ? (state.silentDirHandle ? `${state.silentDirHandle.name}/` : '<picked folder>/')
+                : 'Downloads/';
             uiRefs.folderLabel.textContent = state.rootFolderName
-                ? `Downloads/${state.rootFolderName}/`
+                ? `${baseDir}${state.rootFolderName}/`
                 : (state.isScanning ? 'Scanning folder...' : 'Waiting for folder data...');
+        }
+        if (uiRefs.folderSizeLabel) {
+            uiRefs.folderSizeLabel.textContent = `Total folder size: ${formatBytes(totalFolderBytes)} (${state.files.length} files)`;
         }
 
         const selected = state.files.filter((f) => f.selected);
-        const totalSize = selected.reduce((acc, f) => acc + f.size, 0);
+        const selectedBytes = selected.reduce((acc, f) => acc + f.size, 0);
         const doneCount = state.files.filter((f) => f.status === 'done').length;
+        const failedCount = state.files.filter((f) => f.status === 'error').length;
+        const pendingCount = state.files.filter((f) => f.status === 'queued' || f.status === 'downloading').length;
         const activeText = state.isDownloading ? ` · ${state.activeDownloads}/${state.concurrency} active` : '';
 
+        if (uiRefs.progressStats) {
+            uiRefs.progressStats.textContent = `${doneCount} completed · ${failedCount} failed · ${pendingCount} pending${activeText}`;
+        }
+        if (uiRefs.overallBar) {
+            const totalTargeted = state.files.filter((f) => f.selected || f.status !== 'ready').length || state.files.length;
+            const finished = doneCount + failedCount;
+            const pct = totalTargeted > 0 ? Math.min(100, Math.round((finished / totalTargeted) * 100)) : 0;
+            uiRefs.overallBar.style.width = `${pct}%`;
+        }
+
         if (uiRefs.summaryLabel) {
-            uiRefs.summaryLabel.textContent = `${selected.length}/${state.files.length} selected (${formatBytes(totalSize)})${doneCount ? ` · ${doneCount} done` : ''}${activeText}`;
+            uiRefs.summaryLabel.textContent = `${selected.length}/${state.files.length} selected (${formatBytes(selectedBytes)})`;
         }
         if (uiRefs.chkAll) {
             uiRefs.chkAll.checked = state.files.length > 0 && selected.length === state.files.length;
@@ -1051,11 +1377,19 @@
     function renderControls() {
         if (!uiRefs.btnDownloadAll) return;
         const selectedCount = state.files.filter((f) => f.selected && f.status !== 'done').length;
+        const failedCount = state.files.filter((f) => f.status === 'error').length;
+
         uiRefs.btnDownloadAll.disabled = state.isScanning || state.isDownloading || selectedCount === 0;
         uiRefs.btnPause.disabled = !state.isDownloading;
         uiRefs.btnPause.textContent = state.isPaused ? 'Resume' : 'Pause';
         uiRefs.btnCancel.disabled = !state.isDownloading;
         uiRefs.btnRefresh.disabled = state.isScanning;
+
+        if (uiRefs.btnRetryFailed) {
+            uiRefs.btnRetryFailed.style.display = failedCount > 0 ? 'inline-block' : 'none';
+            uiRefs.btnRetryFailed.disabled = state.isDownloading;
+            uiRefs.btnRetryFailed.textContent = `Retry Failed (${failedCount})`;
+        }
     }
 
     function renderRow(fileItem) {
@@ -1083,6 +1417,7 @@
     function renderUI() {
         if (!uiRefs.root) return;
         renderBanner();
+        renderFailedLog();
         updateSummary();
         renderControls();
 
@@ -1174,6 +1509,7 @@
                     state.rootContentId = nextId;
                     state.rootFolderName = '';
                     state.files = [];
+                    state.failedLog = [];
                     state.fullyPagedIds.clear();
                     renderUI();
                     setTimeout(scanAllFolders, 800);
