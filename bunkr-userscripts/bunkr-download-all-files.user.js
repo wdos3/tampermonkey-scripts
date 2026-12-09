@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Bunkr: Download All Files
 // @namespace    local.bunkr.download-all
-// @version      1.1.3
+// @version      1.2.0
 // @downloadURL    https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/bunkr-userscripts/bunkr-download-all-files.user.js
 // @updateURL      https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/bunkr-userscripts/bunkr-download-all-files.user.js
-// @description  Download every file across a Bunkr album's pages into an album-named folder, with progress and stop controls.
+// @description  Download every file across a Bunkr album's pages into an album-named folder, with progress, stop controls, and optional Silent Direct-to-Disk mode (no download popup).
 // @include      /^https:\/\/(?:[a-z0-9-]+\.)*bunkr\.[a-z]{2,}\/a\/[^/?#]+\/?(?:\?[^#]*)?$/
 // @run-at       document-idle
 // @noframes
@@ -42,6 +42,8 @@
         folder: '',
         queue: [],
         historyError: null,
+        silentMode: Boolean(GM_getValue('bunkr_silent_mode', false)),
+        silentDirHandle: null,
     };
 
     const panel = document.createElement('aside');
@@ -55,6 +57,10 @@
         <progress data-ui="progress" max="100" value="0" aria-label="Overall progress"></progress>
         <div data-ui="current">Files are downloaded one at a time.</div>
         <div data-ui="errors" role="log" aria-label="Download errors"></div>
+        <label class="bunkr-toggle">
+            <input type="checkbox" data-ui="silent">
+            <span>Silent mode (no download popup)</span>
+        </label>
         <div class="bunkr-actions">
             <button type="button" data-ui="start">Download all files</button>
             <button type="button" data-ui="retry" hidden>Retry failed</button>
@@ -64,7 +70,7 @@
         <input type="file" data-ui="picker" webkitdirectory multiple hidden>
         <small data-ui="folder">Save to: Downloads/&lt;album name&gt;/</small>
         <small>Select your existing album folder to recover progress from older script versions. Files stay on your computer.</small>
-        <small>Use Tampermonkey's Browser API download mode for album subfolders. Keep this tab open.</small>
+        <small>Use Tampermonkey's Browser API download mode for album subfolders, or enable Silent mode to write directly to disk without download-bar popups.</small>
     `;
     const style = document.createElement('style');
     style.textContent = `
@@ -83,7 +89,8 @@
         #${PANEL_ID} small { display: block; margin-top: 6px; color: #bdbdbd; overflow-wrap: anywhere; }
         #${PANEL_ID} progress { display: block; width: 100%; height: 8px; margin-top: 10px; accent-color: #35d07f; }
         #${PANEL_ID} [data-ui="errors"] { max-height: 90px; overflow: auto; color: #ff9b9b; overflow-wrap: anywhere; }
-        #${PANEL_ID} .bunkr-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+        #${PANEL_ID} .bunkr-toggle { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: #dcdcdc; cursor: pointer; }
+        #${PANEL_ID} .bunkr-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
         #${PANEL_ID} button {
             flex: 1 1 130px; min-height: 34px; padding: 6px 10px; border: 0; border-radius: 7px;
             background: #35d07f; color: #07130c; cursor: pointer; font: inherit; font-weight: 700;
@@ -99,6 +106,7 @@
     const ui = Object.fromEntries(
         [...panel.querySelectorAll('[data-ui]')].map((element) => [element.dataset.ui, element]),
     );
+    ui.silent.checked = state.silentMode;
 
     function formatBytes(bytes) {
         if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -124,7 +132,10 @@
             }
             ui.current.textContent = state.current.name + ' — ' + progress;
         }
-        ui.folder.textContent = `Save to: Downloads/${state.folder || '<album name>'}/`;
+        const baseLabel = state.silentMode
+            ? (state.silentDirHandle ? `${state.silentDirHandle.name}/` : '<picked folder>/')
+            : 'Downloads/';
+        ui.folder.textContent = `Save to: ${baseLabel}${state.folder || '<album name>'}/`;
         const completed = state.queue.filter((file) => file.status === 'completed').length;
         const failed = state.queue.filter((file) => file.status === 'failed').length;
         const remaining = state.queue.length - completed;
@@ -138,6 +149,7 @@
         ui.start.disabled = state.running || Boolean(state.historyError);
         ui.retry.disabled = state.running || Boolean(state.historyError);
         ui.recover.disabled = state.running || Boolean(state.historyError);
+        ui.silent.disabled = state.running;
         ui.stop.hidden = !state.running;
         ui.stop.disabled = state.stopRequested;
     }
@@ -225,8 +237,6 @@
     async function readPage(url) {
         let response;
         let browserError;
-        // Same-origin HTML reads use the page's working session and cookies.
-        // Tampermonkey remains available for cross-origin redirects and services.
         if (url.origin === window.location.origin) {
             try {
                 response = await fetchPage(url);
@@ -286,8 +296,6 @@
     }
 
     async function collectFiles() {
-        // Always request the unfiltered, paginated album, even when started from
-        // advanced view or a later page. Advanced view only renders its first 100 cards.
         let baseUrl = new URL('/a/' + albumPath[1], window.location.origin);
         const files = new Map();
         const seenPages = new Set();
@@ -326,8 +334,6 @@
         const script = [...result.doc.scripts].find((element) => /^\s*window\.albumFiles\s*=/.test(element.textContent));
         const match = script?.textContent.match(/^\s*window\.albumFiles\s*=\s*(\[[\s\S]*\])\s*;/);
         if (!match) throw new Error('Exact album file sizes are unavailable; saved progress was not changed');
-        // Normalize object keys and trailing commas outside quoted strings only.
-        // The embedded array is parsed as data; website JavaScript is never evaluated.
         const json = match[1].replace(/"(?:\\.|[^"\\])*"|([A-Za-z_$][\w$]*)\s*:|(,)(?=\s*[}\]])/g,
             (token, key, comma) => key ? JSON.stringify(key) + ':' : comma ? '' : token);
         const entries = JSON.parse(json);
@@ -400,8 +406,6 @@
             throw new Error('Unrecognized Bunkr download link');
         }
 
-        // This is Bunkr's download-button API for every file type. Archives have
-        // no preview/jsCDN data, so using the API also covers those files.
         const response = await request(new URL('/api/_001_v2', downloadUrl), {
             method: 'POST',
             headers: {
@@ -433,7 +437,7 @@
         media.searchParams.set('token', signature.token);
         media.searchParams.set('ex', String(signature.ex));
         media.searchParams.set('n', filename);
-        return { url: media.href, name: state.folder + '/' + filename };
+        return { url: media.href, name: state.folder + '/' + filename, filename };
     }
 
     function safeFilename(name) {
@@ -441,7 +445,84 @@
         return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(safe) ? '_' + safe : safe;
     }
 
+    // =========================================================================
+    // Silent Direct-to-Disk Helpers (File System Access API + GM_xmlhttpRequest)
+    // =========================================================================
+    async function ensureSilentDirectory() {
+        if (typeof window.showDirectoryPicker !== 'function') {
+            throw new Error('Silent mode requires a Chromium browser with File System Access API (showDirectoryPicker)');
+        }
+        if (!state.silentDirHandle) {
+            state.silentDirHandle = await window.showDirectoryPicker({
+                id: 'bunkr-downloads',
+                mode: 'readwrite',
+                startIn: 'downloads',
+            });
+        }
+        return state.silentDirHandle;
+    }
+
+    async function getUniqueFileHandle(dirHandle, filename) {
+        const dotIdx = filename.lastIndexOf('.');
+        const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+        const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+        let candidate = filename;
+        for (let counter = 1; counter < 1000; counter++) {
+            try {
+                await dirHandle.getFileHandle(candidate, { create: false });
+                candidate = `${stem} (${counter})${ext}`;
+            } catch (err) {
+                if (err?.name === 'NotFoundError') {
+                    return dirHandle.getFileHandle(candidate, { create: true });
+                }
+                throw err;
+            }
+        }
+        return dirHandle.getFileHandle(candidate, { create: true });
+    }
+
+    function fetchBlobSilent(url) {
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url,
+                responseType: 'blob',
+                timeout: 0,
+                onprogress: (progress) => {
+                    state.loaded = Number(progress.loaded) || 0;
+                    state.bytes = Number(progress.total) || 0;
+                    updatePanel();
+                },
+                onload: (resp) => {
+                    if (resp.status >= 200 && resp.status < 300 && resp.response) {
+                        resolve(resp.response);
+                    } else {
+                        reject(new Error(`HTTP ${resp.status || 'error'} during silent download`));
+                    }
+                },
+                onerror: (details) => {
+                    const reason = details?.error || details?.statusText || 'Network error';
+                    reject(new Error(reason));
+                },
+                ontimeout: () => reject(new Error('Silent download timed out')),
+            });
+        });
+    }
+
+    async function downloadFileSilent(info) {
+        const rootDir = await ensureSilentDirectory();
+        const albumDir = await rootDir.getDirectoryHandle(state.folder, { create: true });
+        const blob = await fetchBlobSilent(info.url);
+        const fileHandle = await getUniqueFileHandle(albumDir, info.filename);
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+    }
+
     function downloadFile(info) {
+        if (state.silentMode) {
+            return downloadFileSilent(info);
+        }
         return new Promise((resolve, reject) => {
             GM_download({
                 url: info.url, name: info.name, saveAs: false, conflictAction: 'uniquify',
@@ -473,6 +554,15 @@
 
     async function startDownloads(mode) {
         if (state.running) return;
+        if (state.silentMode && !state.silentDirHandle) {
+            try {
+                await ensureSilentDirectory();
+            } catch (err) {
+                reportError(err);
+                updatePanel('Folder selection cancelled');
+                return;
+            }
+        }
         Object.assign(state, {
             running: true, stopRequested: false, total: 0, processed: 0,
             completed: 0, failed: 0, current: null, loaded: 0, bytes: 0,
@@ -480,12 +570,12 @@
         ui.errors.replaceChildren();
         updatePanel();
         try {
-            if (typeof GM_download !== 'function' || typeof GM_xmlhttpRequest !== 'function') {
+            if (typeof GM_xmlhttpRequest !== 'function' || (!state.silentMode && typeof GM_download !== 'function')) {
                 throw new Error('Install this script in Tampermonkey to enable downloads');
             }
             restoreProgress();
-            if (typeof GM_info !== 'undefined' && GM_info.downloadMode !== 'browser') {
-                throw new Error('Set Tampermonkey Settings → Download Mode to Browser API so album subfolders are preserved');
+            if (!state.silentMode && typeof GM_info !== 'undefined' && GM_info.downloadMode !== 'browser') {
+                throw new Error('Set Tampermonkey Settings → Download Mode to Browser API (or enable Silent mode)');
             }
             let origin = window.location.origin;
             if (mode !== 'failed') {
@@ -530,8 +620,6 @@
                 }
                 state.processed += 1;
                 state.current = null;
-                // Store only file identities and outcomes, never expiring signed URLs.
-                // A storage failure stops the queue instead of silently losing progress.
                 saveProgress();
                 updatePanel();
                 if (fatalError) throw fatalError;
@@ -554,6 +642,11 @@
         }
     }
 
+    ui.silent.addEventListener('change', () => {
+        state.silentMode = ui.silent.checked;
+        GM_setValue('bunkr_silent_mode', state.silentMode);
+        updatePanel();
+    });
     ui.start.addEventListener('click', () => startDownloads('remaining'));
     ui.retry.addEventListener('click', () => startDownloads('failed'));
     ui.recover.addEventListener('click', () => ui.picker.click());
