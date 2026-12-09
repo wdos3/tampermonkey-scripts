@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Filester: Download All Files
 // @namespace    local.filester.download-all
-// @version      1.1.3
+// @version      1.2.0
 // @updateURL      https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/filester-userscripts/filester-download-all-files.user.js
 // @downloadURL    https://raw.githubusercontent.com/wdos3/tampermonkey-scripts/main/filester-userscripts/filester-download-all-files.user.js
-// @description  Download every file in a Filester folder into a folder named after that Filester folder, with visible progress.
+// @description  Download every file in a Filester folder into a folder named after that Filester folder, with visible progress and optional Silent Direct-to-Disk mode (no download popup).
 // @match        https://filester.me/f/*
 // @match        https://www.filester.me/f/*
 // @match        https://filester.gg/f/*
@@ -14,6 +14,9 @@
 // @run-at       document-idle
 // @noframes
 // @grant        GM_download
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @connect      filester.me
 // @connect      www.filester.me
 // @connect      filester.gg
@@ -24,6 +27,7 @@
 // @connect      p1.filester.me
 // @connect      rs2.filester.me
 // @connect      fsc2.cdn.cr
+// @connect      *
 // ==/UserScript==
 
 (function () {
@@ -55,6 +59,8 @@
         currentTotal: 0,
         downloadSubfolder: null,
         errors: [],
+        silentMode: Boolean(GM_getValue('filester_silent_mode', false)),
+        silentDirHandle: null,
     };
 
     const panel = document.createElement('aside');
@@ -68,13 +74,17 @@
         </div>
         <div class="filester-bulk-current" id="filester-bulk-current">Files are downloaded one at a time.</div>
         <div class="filester-bulk-errors" id="filester-bulk-errors"></div>
+        <label class="filester-bulk-toggle">
+            <input type="checkbox" id="filester-bulk-silent">
+            <span>Silent mode (no download popup)</span>
+        </label>
         <div class="filester-bulk-actions">
             <button type="button" id="filester-bulk-start">Download all files</button>
             <button type="button" id="filester-bulk-stop" hidden>Stop after current</button>
         </div>
         <div class="filester-bulk-note" id="filester-bulk-folder">Mass-download folder: detecting…</div>
         <div class="filester-bulk-note">
-            If the browser asks, allow multiple downloads for this site.
+            Enable Silent mode to write directly to disk without browser download-bar popups.
         </div>
     `;
 
@@ -145,10 +155,20 @@
             overflow-wrap: anywhere;
         }
 
+        #${PANEL_ID} .filester-bulk-toggle {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-top: 10px;
+            font-size: 12px;
+            color: #dcdcdc;
+            cursor: pointer;
+        }
+
         #${PANEL_ID} .filester-bulk-actions {
             display: flex;
             gap: 8px;
-            margin-top: 12px;
+            margin-top: 10px;
         }
 
         #${PANEL_ID} button {
@@ -189,9 +209,11 @@
         current: panel.querySelector('#filester-bulk-current'),
         errors: panel.querySelector('#filester-bulk-errors'),
         folder: panel.querySelector('#filester-bulk-folder'),
+        silent: panel.querySelector('#filester-bulk-silent'),
         start: panel.querySelector('#filester-bulk-start'),
         stop: panel.querySelector('#filester-bulk-stop'),
     };
+    ui.silent.checked = state.silentMode;
 
     function delay(milliseconds) {
         return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -259,9 +281,14 @@
         ui.errors.textContent = state.errors.length
             ? state.errors.slice(-3).join(' | ')
             : '';
+
+        const baseLabel = state.silentMode
+            ? (state.silentDirHandle ? state.silentDirHandle.name + '/' : '<picked folder>/')
+            : 'Downloads/';
         ui.folder.textContent = state.downloadSubfolder
-            ? 'Save to: Downloads/' + state.downloadSubfolder + '/'
-            : 'The folder name will be read when the download starts.';
+            ? 'Save to: ' + baseLabel + state.downloadSubfolder + '/'
+            : (state.silentMode ? 'Silent mode: will ask for folder once on start.' : 'The folder name will be read when the download starts.');
+        ui.silent.disabled = state.running;
     }
 
     function updateCollectionProgress(page, totalPages, fileCount) {
@@ -358,8 +385,6 @@
     }
 
     async function collectAllFiles() {
-        // Read page 1 afresh: filters and "Load all pages" can remove or replace
-        // the visible pagination, including when the user started on a later page.
         const firstPage = await fetchFolderPage(1);
         const totalPages = getTotalPages(firstPage);
         const filesBySlug = new Map();
@@ -457,7 +482,93 @@
         return (state.downloadSubfolder ? state.downloadSubfolder + '/' : '') + safeFilename(name);
     }
 
+    // =========================================================================
+    // Silent Direct-to-Disk Helpers (File System Access API + GM_xmlhttpRequest)
+    // =========================================================================
+    async function ensureSilentDirectory() {
+        if (typeof window.showDirectoryPicker !== 'function') {
+            throw new Error('Silent mode requires a Chromium browser with File System Access API (showDirectoryPicker)');
+        }
+        if (!state.silentDirHandle) {
+            state.silentDirHandle = await window.showDirectoryPicker({
+                id: 'filester-downloads',
+                mode: 'readwrite',
+                startIn: 'downloads',
+            });
+        }
+        return state.silentDirHandle;
+    }
+
+    async function getUniqueFileHandle(dirHandle, filename) {
+        const dotIdx = filename.lastIndexOf('.');
+        const stem = dotIdx > 0 ? filename.slice(0, dotIdx) : filename;
+        const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
+        let candidate = filename;
+        for (let counter = 1; counter < 1000; counter++) {
+            try {
+                await dirHandle.getFileHandle(candidate, { create: false });
+                candidate = `${stem} (${counter})${ext}`;
+            } catch (err) {
+                if (err?.name === 'NotFoundError') {
+                    return dirHandle.getFileHandle(candidate, { create: true });
+                }
+                throw err;
+            }
+        }
+        return dirHandle.getFileHandle(candidate, { create: true });
+    }
+
+    function fetchBlobSilent(url, onProgress) {
+        if (typeof GM_xmlhttpRequest !== 'function') {
+            return Promise.reject(new Error('GM_xmlhttpRequest is unavailable for Silent mode'));
+        }
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'GET',
+                url,
+                responseType: 'blob',
+                timeout: 0,
+                onprogress: (progress) => {
+                    const loaded = Number(progress.loaded);
+                    const total = Number(progress.total);
+                    const percent = total > 0
+                        ? Math.max(0, Math.min(100, (loaded / total) * 100))
+                        : 0;
+                    onProgress({ loaded, total, percent });
+                },
+                onload: (resp) => {
+                    if (resp.status >= 200 && resp.status < 300 && resp.response) {
+                        resolve(resp.response);
+                    } else {
+                        reject(new Error('HTTP ' + (resp.status || 'error') + ' during silent download'));
+                    }
+                },
+                onerror: (details) => reject(new Error(
+                    details && (details.error || details.statusText)
+                        ? (details.error || details.statusText)
+                        : 'Silent download failed',
+                )),
+                ontimeout: () => reject(new Error('Silent download timed out')),
+            });
+        });
+    }
+
+    async function downloadFileSilent(downloadInfo, onProgress) {
+        const rootDir = await ensureSilentDirectory();
+        const targetDir = state.downloadSubfolder
+            ? await rootDir.getDirectoryHandle(state.downloadSubfolder, { create: true })
+            : rootDir;
+        const blob = await fetchBlobSilent(downloadInfo.url, onProgress);
+        const fileHandle = await getUniqueFileHandle(targetDir, safeFilename(downloadInfo.name));
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+    }
+
     function downloadFile(downloadInfo, onProgress) {
+        if (state.silentMode) {
+            return downloadFileSilent(downloadInfo, onProgress);
+        }
         if (typeof GM_download !== 'function') {
             return Promise.reject(new Error('GM_download is unavailable; verify this is running in Tampermonkey'));
         }
@@ -494,6 +605,16 @@
     async function startDownloads() {
         if (state.running) {
             return;
+        }
+
+        if (state.silentMode && !state.silentDirHandle) {
+            try {
+                await ensureSilentDirectory();
+            } catch (error) {
+                state.errors.push(errorMessage(error));
+                updatePanel('Folder selection cancelled');
+                return;
+            }
         }
 
         state.running = true;
@@ -602,6 +723,11 @@
         }
     }
 
+    ui.silent.addEventListener('change', () => {
+        state.silentMode = ui.silent.checked;
+        GM_setValue('filester_silent_mode', state.silentMode);
+        updatePanel();
+    });
     ui.start.addEventListener('click', startDownloads);
     ui.stop.addEventListener('click', () => {
         state.stopRequested = true;
